@@ -17,6 +17,7 @@
 """
 import asyncio
 import json
+import logging
 import os
 import time
 import uuid
@@ -33,6 +34,25 @@ from playwright.async_api import async_playwright
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROFILE_DIR = os.path.join(HERE, "browser_profile")
 BASE = "https://www.llm.ford.com"
+
+# --------------------------------------------------------------------------- #
+# 日志：同时输出到控制台和 logs/gateway.log
+# --------------------------------------------------------------------------- #
+LOG_DIR = os.path.join(HERE, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+LOG_LEVEL = os.environ.get("FORD_LLM_LOG_LEVEL", "INFO").upper()
+
+logger = logging.getLogger("fordllm")
+if not logger.handlers:
+    logger.setLevel(LOG_LEVEL)
+    _fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+    _fh = logging.FileHandler(os.path.join(LOG_DIR, "gateway.log"), encoding="utf-8")
+    _fh.setFormatter(_fmt)
+    _sh = logging.StreamHandler()
+    _sh.setFormatter(_fmt)
+    logger.addHandler(_fh)
+    logger.addHandler(_sh)
+    logger.propagate = False
 
 DEFAULT_MODEL = os.environ.get("FORD_LLM_DEFAULT_MODEL", "gpt-o3-mini")
 HEADLESS = os.environ.get("FORD_LLM_HEADLESS", "0") == "1"
@@ -113,7 +133,8 @@ class FordSession:
 
     async def trpc_post(self, proc: str, payload: dict) -> Any:
         url = f"{BASE}/api/trpc/{proc}?batch=1"
-        body = json.dumps({"0": {"json": payload}})
+        body = json.dumps({"0": {"json": payload}}, ensure_ascii=False)
+        logger.info("→ tRPC %s 入参: %s", proc, json.dumps(payload, ensure_ascii=False))
         res = await self.page.evaluate(
             """async ([u, b]) => {
                 const r = await fetch(u, {method:'POST', credentials:'include',
@@ -122,19 +143,26 @@ class FordSession:
             }""",
             [url, body],
         )
+        logger.info("← tRPC %s 状态: %s", proc, res["status"])
         if res["status"] in (401, 403):
             raise PermissionError("登录已失效")
         try:
             data = json.loads(res["text"])[0]
         except Exception:
+            logger.error("tRPC %s 返回异常 (HTTP %s): %s", proc, res["status"], res["text"][:300])
             raise RuntimeError(f"{proc} 返回异常 (HTTP {res['status']}): {res['text'][:300]}")
         if "error" in data:
             msg = data["error"].get("json", {}).get("message") or json.dumps(data["error"])[:300]
+            logger.error("tRPC %s 失败: %s", proc, msg)
             raise RuntimeError(f"{proc} 失败: {msg}")
         return data["result"]["data"]["json"]
 
     async def generate(self, content: str, model: str, reasoning: str = "medium"):
         """发起一次生成并以异步生成器返回 text-delta 文本片段。"""
+        logger.info(
+            "generate 调用: model=%s reasoning=%s temporary=%s content=%s",
+            model, reasoning, TEMPORARY, content[:500] + ("..." if len(content) > 500 else ""),
+        )
         try:
             created = await self.trpc_post("generation.create", {
                 "type": "new",
@@ -321,11 +349,18 @@ async def models(authorization: Optional[str] = Header(None)):
 @app.post("/v1/chat/completions")
 async def chat_completions(body: ChatCompletionRequest, authorization: Optional[str] = Header(None)):
     check_auth(authorization)
+    logger.info(
+        "收到 /v1/chat/completions: model=%s stream=%s reasoning_effort=%s 原始请求=%s",
+        body.model, body.stream, body.reasoning_effort,
+        json.dumps(body.model_dump(exclude_none=True), ensure_ascii=False),
+    )
     prompt = build_prompt(body.messages)
     if not prompt:
+        logger.warning("messages 为空，返回 400")
         return err(400, "messages 不能为空")
     model = pick_model(body.model)
     reasoning = body.reasoning_effort if body.reasoning_effort in ("low", "medium", "high") else "medium"
+    logger.info("模型映射: %s -> %s, reasoning=%s, prompt 长度=%d", body.model, model, reasoning, len(prompt))
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
 
