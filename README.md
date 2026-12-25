@@ -1,113 +1,156 @@
-# FordLLM OpenAI API Gateway
+# FordLLM API Gateway
 
-将 Ford 内部企业大模型平台 (`www.llm.ford.com`) 封装为标准兼容的 OpenAI API 接口的轻量级 Python 网关。支持同步调用、流式输出 (`stream=True`)、多轮对话以及多模型切换。
+把 Ford 内部 LLM 门户 (`https://www.llm.ford.com`) 封装成 **OpenAI 兼容** 与 **Anthropic 兼容** 的本地 HTTP API，让你现有的 OpenAI SDK / IDE 插件 / LangChain 等工具可以直接调用。
 
----
-
-## 功能特性
-
-- **标准 OpenAI 接口**：支持 `/v1/chat/completions` 与 `/v1/models`，可直接对接任何支持 OpenAI SDK 的程序、客户端或 IDE 插件。
-- **真实流式输出**：通过网关底层与网页端 SSE（Server-Sent Events）对接，支持真正的逐字流式打字机效果。
-- **多模型支持**：支持 GPT、Claude、DeepSeek、GLM、Gemini 等多个企业托管模型。
-- **登录态持久化**：使用 Playwright 持久化浏览器会话（`browser_profile/`），免去重复登录；支持企业 SSO 身份认证。
-- **临时对话模式**：默认启用临时对话 (`temporary=True`)，调用时不会在网页端历史记录中留下杂乱的对话留痕。
+- 使用 Playwright 持久化浏览器配置 (`browser_profile/`) 保存 SSO 登录态，无需在代码里放 cookie 或 token。
+- 在已登录页面内用 `fetch` 调用站点自身的 tRPC 接口 (`generation.create` + `generation.subscribe`)，流式转发回答。
+- 入口文件仍是 `ford_openai_proxy.py`，实现位于 `fordgw/` 包。
 
 ---
 
-## 环境要求
+## 支持的接口
 
-- **操作系统**：Windows / Linux / macOS
-- **Python**：3.10+ (项目环境位于 `C:\env\python-full\` 或标准 Python)
+| 接口 | 方法 | 说明 |
+| :--- | :--- | :--- |
+| `/v1/chat/completions` | POST | OpenAI Chat Completions（流式/非流式、工具调用、`n`、`stop`、`max_tokens`、`response_format`、推理内容） |
+| `/v1/completions` | POST | 旧版文本补全（支持 `prompt` 字符串/数组、`n`、`echo`、流式） |
+| `/v1/responses` | POST | OpenAI Responses API（`input`、`instructions`、工具调用、`previous_response_id`、流式事件） |
+| `/v1/messages` | POST | Anthropic Messages API（`system`、工具 `tool_use`/`tool_result`、流式事件） |
+| `/v1/messages/count_tokens` | POST | Anthropic token 估算 |
+| `/v1/models` | GET | 列出可用模型 |
+| `/v1/models/{id}` | GET | 查询单个模型 |
+| `/health` | GET | 健康检查（登录态、在途/排队请求数） |
+
+未实现的端点（`/v1/embeddings`、图像、语音、`/v1/files`、`/v1/batches`、微调）会返回明确的 JSON 错误（HTTP 501, `code: unsupported_endpoint`），而不是 404 页面。
+
+### 关于上游能力的边界
+
+FordLLM 站点每次生成只接受 **一条用户消息**，没有原生 function calling、没有 token 上限开关、也不会返回真实 token 用量。因此本网关做了如下适配（均为「模拟」而非后端原生能力）：
+
+- **多轮对话**：把完整的 OpenAI/Anthropic `messages` 压平成一段对话记录发给站点（无状态，最稳）。
+- **工具调用**：把工具定义注入提示词，要求模型用 `<tool_call>{...}</tool_call>` 输出，再解析回结构化的 `tool_calls` / `tool_use`（流式也支持）。
+- **JSON 模式**：通过提示词要求模型只输出 JSON，并在返回时去掉代码围栏/多余文本。
+- **`stop` / `max_tokens`**：在网关侧按字符截断（`max_tokens` 按字符权重估算 token）。
+- **`usage`**：基于字符的粗略 token 估算，非真实计费数据。
+- **推理内容**（`reasoning_content` / Anthropic `thinking`）：若站点返回 `reasoning-delta` 事件则转发，可用 `FORD_LLM_EXPOSE_REASONING=0` 关闭。
+- **联网搜索**：模型名加 `:online` 后缀、或请求头 `X-Ford-Search: 1`、或 OpenAI 的 `web_search_options` 可开启站点的 `search` 标志。
 
 ---
 
-## 快速安装与配置
+## 快速开始（Windows）
 
-1. **安装依赖**：
+1. 安装依赖：
    ```bash
    pip install -r requirements.txt
-   ```
-   *(依赖包含：`fastapi`, `uvicorn`, `playwright`, `pydantic`, `requests`)*
-
-2. **安装 Playwright 浏览器内核**（首次使用需安装）：
-   ```bash
    playwright install chromium
    ```
+2. 启动：
+   ```cmd
+   start_server.bat
+   ```
+   首次启动会弹出浏览器，请在窗口中完成 Microsoft SSO 登录（登录态保存在 `browser_profile/`）。登录成功后后续可设 `FORD_LLM_HEADLESS=1` 无头运行。
 
 ---
 
-## 启动服务
+## 配置（环境变量）
 
-### 方法一：通过批处理脚本（Windows 推荐）
-双击运行根目录下的 `start_server.bat`，或在命令行中执行：
-```cmd
-start_server.bat
-```
-*(首次运行会弹出浏览器窗口，请在其中手动完成 FordLLM 账号登录。登录成功后，后续启动可保持无感复用)*
-
-### 方法二：通过命令行启动
-```bash
-python ford_openai_proxy.py
-```
-
----
-
-## 配置项（环境变量）
-
-可通过设置环境变量自定义网关行为：
-
-| 环境变量 | 默认值 | 说明 |
+| 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PORT` | `8000` | 网关监听端口 |
-| `FORD_LLM_DEFAULT_MODEL` | `gpt-o3-mini` | 默认模型名称 |
-| `FORD_LLM_HEADLESS` | `0` | 是否无头运行（`1` 表示后台无界面，需确保已登录过） |
-| `FORD_LLM_TEMPORARY` | `1` | 是否为临时对话（`1` 不留网页历史记录，`0` 保留历史记录） |
-| `FORD_LLM_API_KEY` | *(空)* | 可选的安全凭证。设置后客户端必须携带对应的 `Authorization: Bearer <key>` |
+| `PORT` | `8000` | 监听端口 |
+| `HOST` | `127.0.0.1` | 监听地址 |
+| `FORD_LLM_DEFAULT_MODEL` | `gpt-o3-mini` | 默认模型（未知模型也回退到它） |
+| `FORD_LLM_HEADLESS` | `0` | `1` 无头运行（需已登录过） |
+| `FORD_LLM_TEMPORARY` | `1` | `1` 用临时对话，不在站点历史留记录 |
+| `FORD_LLM_API_KEY` | *(空)* | 设置后客户端必须带 `Authorization: Bearer <key>` 或 `x-api-key`；支持逗号分隔多个 |
+| `FORD_LLM_STRICT_MODELS` | `0` | `1` 时未知模型返回 404 而非回退默认 |
+| `FORD_LLM_MODEL_ALIASES` | *(空)* | JSON 对象，自定义模型别名，如 `{"gpt-5":"gpt-6.1-terra"}` |
+| `FORD_LLM_CONCURRENCY` | `4` | 同时进行的最大生成数，超出排队 |
+| `FORD_LLM_QUEUE_TIMEOUT` | `120` | 排队等待上限（秒），超时返回 429 |
+| `FORD_LLM_RETRIES` | `1` | 后端在产出内容前失败时的重试次数 |
+| `FORD_LLM_TIMEOUT` | `180` | 等待模型响应的超时（秒） |
+| `FORD_LLM_IMAGE_POLICY` | `error` | 遇到图片/文件输入：`error` 报 400，`placeholder` 用占位文本替代 |
+| `FORD_LLM_EXPOSE_REASONING` | `1` | 是否转发推理/思考内容 |
+| `FORD_LLM_LOG_LEVEL` | `INFO` | 日志级别 |
+| `FORD_LLM_LOG_DIR` | `logs` | 日志目录（`gateway.log`，自动滚动） |
+| `FORD_LLM_LOG_CONTENT_MAX` | `0` | 日志中正文截断长度：`0` 完整，`>0` 截断，`-1` 不记录正文 |
+| `FORD_LLM_RESPONSE_STORE` | `500` | Responses API `previous_response_id` 内存存储条数 |
 
 ---
 
-## 调用示例
+## 使用示例
 
-### 1. Python (OpenAI SDK)
+### OpenAI SDK（Chat Completions）
 
 ```python
 import openai
 
-client = openai.OpenAI(
-    base_url="http://localhost:8000/v1",
-    api_key="not-needed"  # 如果未设置 FORD_LLM_API_KEY，填任意值即可
-)
+client = openai.OpenAI(base_url="http://localhost:8000/v1", api_key="not-needed")
 
-# 同步调用
-response = client.chat.completions.create(
-    model="gpt-6.1-terra",  # 可选: gpt-6.1-terra, claude-5.5-sonnet, deepseek-v4.1-flash, glm-5.3 等
+resp = client.chat.completions.create(
+    model="gpt-6.1-terra",
     messages=[
         {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": "你好，请自我介绍一下"}
-    ]
+        {"role": "user", "content": "用一句话解释什么是网关。"},
+    ],
 )
-print(response.choices[0].message.content)
+print(resp.choices[0].message.content)
 
-# 流式调用 (Stream)
-stream_response = client.chat.completions.create(
+stream = client.chat.completions.create(
     model="claude-5.5-sonnet",
-    messages=[{"role": "user", "content": "写一首关于春天的短诗"}],
-    stream=True
+    messages=[{"role": "user", "content": "写一首五言绝句。"}],
+    stream=True,
 )
-
-for chunk in stream_response:
-    delta = chunk.choices[0].delta.content
-    if delta:
-        print(delta, end="", flush=True)
-print()
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
 ```
 
-### 2. cURL 调用
+### 工具调用
+
+```python
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "查询城市天气",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
+}]
+resp = client.chat.completions.create(
+    model="gpt-o3-mini",
+    messages=[{"role": "user", "content": "北京今天天气怎么样？"}],
+    tools=tools,
+)
+print(resp.choices[0].message.tool_calls)
+```
+
+### Responses API
+
+```python
+resp = client.responses.create(model="gpt-o3-mini", input="你好")
+print(resp.output_text)
+resp2 = client.responses.create(
+    model="gpt-o3-mini", input="继续", previous_response_id=resp.id)
+```
+
+### Anthropic 风格的客户端
+
+```bash
+curl http://localhost:8000/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: not-needed" \
+  -d '{
+    "model": "claude-5.5-sonnet",
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
+
+### cURL（Chat Completions）
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer not-needed" \
   -d '{
     "model": "deepseek-v4.1-flash",
     "messages": [{"role": "user", "content": "Hello"}],
@@ -117,24 +160,65 @@ curl http://localhost:8000/v1/chat/completions \
 
 ---
 
-## 支持的模型列表
+## 可用模型
 
-可通过请求 `http://localhost:8000/v1/models` 获取完整列表。当前支持并经过验证的模型包括：
+`/v1/models` 返回的名字（括号内为站点内部 ID）：
 
-- `gpt-6.1-terra`
+- `gpt-6.1-terra` (`gpt`)
 - `gpt-o3-mini`
 - `gpt-o1`
-- `claude-5.5-sonnet` / `claude-sonnet`
+- `gpt-astra`
+- `gpt-code`
+- `claude-5.5-sonnet` / `claude-sonnet` (`claude-sonnet`)
 - `claude-opus`
 - `muse-spark`
-- `glm-5.3`
-- `deepseek-v4.1-flash`
+- `glm-5.3` (`glm`)
+- `deepseek-v4.1-flash` (`deepseek`)
 - `gemini-flash`
+
+任意模型名后加 `:online` 可开启联网搜索，例如 `gpt-o3-mini:online`。
+
+---
+
+## 日志
+
+每次请求都会记录到控制台和 `logs/gateway.log`，包含：
+
+- 收到的原始请求体（含所有参数）；
+- 模型映射、最终发给站点的 prompt；
+- 发给 FordLLM 的 tRPC 入参（这是「实际传参内容」）；
+- 返回结果、耗时、错误；
+- 每条日志带 `request_id`（也通过响应头 `x-request-id` 返回），便于排查。
+
+日志会自动脱敏 `Bearer`/`sk-`/`x-api-key` 等密钥；正文长度可用 `FORD_LLM_LOG_CONTENT_MAX` 控制。
+
+---
+
+## 测试
+
+```bash
+python -m pytest tests -q
+```
+
+测试用假后端 (`tests/conftest.py::FakeBackend`) 覆盖各协议、流式、工具调用、`stop`/`max_tokens`、并发排队与重试等，不需要登录或浏览器。
+
+---
+
+## 文件 / 图片上传（待抓包实现）
+
+上游站点有附件上传，但网关目前无法自动处理图片/文件输入。如需支持，请先用抓包脚本捕获站点真实的「上传」接口：
+
+```bash
+python capture_files.py
+```
+
+按提示在浏览器里手动上传文件并发送一条消息，接口信息会保存到 `probe_output/capture.jsonl`。拿到上传接口后再据此扩展。
 
 ---
 
 ## 注意事项
 
-1. **网络与 VPN**：请确保运行环境能够正常访问公司内网及 `www.llm.ford.com`。
-2. **会话过期**：若企业 SSO 登录状态失效，服务日志会提示登录失效，只需重新运行服务并在弹出的浏览器中手动登录一次即可刷新凭证。
-3. **安全性**：网关默认监听 `127.0.0.1`（仅本机可访问）。如需局域网共享，请注意配合 `FORD_LLM_API_KEY` 使用，并遵守公司信息安全规范。
+1. 需要能访问 Ford 内网与 VPN；`www.llm.ford.com` 须可达。
+2. 登录态会过期，过期后需重新登录（`/health` 会显示 `logged_in: false`）。
+3. 默认只监听 `127.0.0.1`；对外开放时请设置 `FORD_LLM_API_KEY`。
+4. `temperature`、`top_p`、`seed` 等上游不支持的采样参数会被忽略（会记入日志），不会报错。
