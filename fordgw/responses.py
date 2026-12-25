@@ -7,7 +7,7 @@ import time
 from collections import OrderedDict
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from .common import apply_headers, note_ignored, opt_int, parts_to_text, resolve_model, stop_list
+from .common import apply_headers, content_to_text, note_ignored, opt_int, resolve_model, stop_list
 from .config import Config
 from .errors import GatewayError, InvalidRequest, openai_error_body
 from .logs import logger
@@ -35,7 +35,7 @@ class ResponseStore:
         return v
 
 
-def _items_to_msgs(cfg: Config, inp: Any) -> List[Msg]:
+async def _items_to_msgs(cfg: Config, inp: Any, files: list) -> List[Msg]:
     if isinstance(inp, str):
         return [Msg("user", inp)]
     if not isinstance(inp, list):
@@ -50,7 +50,7 @@ def _items_to_msgs(cfg: Config, inp: Any) -> List[Msg]:
         t = it.get("type") or ("message" if "role" in it else None)
         if t == "message":
             role = "system" if it.get("role") == "developer" else it.get("role", "user")
-            msgs.append(Msg(role, parts_to_text(cfg, it.get("content"))))
+            msgs.append(Msg(role, await content_to_text(cfg, it.get("content"), files)))
         elif t == "function_call":
             tc = ToolCall(it.get("call_id") or it.get("id") or new_id("call_"), it.get("name", ""),
                           it.get("arguments") or "{}")
@@ -66,9 +66,10 @@ def _items_to_msgs(cfg: Config, inp: Any) -> List[Msg]:
     return msgs
 
 
-def build_spec(cfg: Config, store: ResponseStore, body: Dict[str, Any], request) -> ChatSpec:
+async def build_spec(cfg: Config, store: ResponseStore, body: Dict[str, Any], request) -> ChatSpec:
     shown, site, search = resolve_model(cfg, body.get("model"))
     msgs: List[Msg] = []
+    files: list = []
     prev = body.get("previous_response_id")
     if prev:
         hist = store.get(prev)
@@ -80,7 +81,7 @@ def build_spec(cfg: Config, store: ResponseStore, body: Dict[str, Any], request)
         msgs.insert(0, Msg("system", str(body["instructions"])))
     if "input" not in body:
         raise InvalidRequest("缺少 `input`", param="input")
-    msgs.extend(_items_to_msgs(cfg, body["input"]))
+    msgs.extend(await _items_to_msgs(cfg, body["input"], files))
 
     jm = None
     fmt = (body.get("text") or {}).get("format") if isinstance(body.get("text"), dict) else None
@@ -91,7 +92,7 @@ def build_spec(cfg: Config, store: ResponseStore, body: Dict[str, Any], request)
             jm = {"type": "json_schema", "schema": fmt.get("schema")}
     effort = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
     spec = ChatSpec(
-        model=shown, site_model=site, messages=msgs, tools=parse_tools(body),
+        model=shown, site_model=site, messages=msgs, files=files, tools=parse_tools(body),
         max_tokens=opt_int(body, "max_output_tokens"), json_mode=jm,
         reasoning=normalize_effort(effort), search=search or any(
             isinstance(t, dict) and str(t.get("type", "")).startswith("web_search") for t in body.get("tools") or []),

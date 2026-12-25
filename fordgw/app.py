@@ -114,7 +114,7 @@ def create_app(cfg: Optional[Config] = None, backend: Optional[Backend] = None) 
     async def chat_completions(request: Request):
         check_auth(request)
         body = await read_json(request)
-        spec = openai_chat.build_spec(cfg, body, request)
+        spec = await openai_chat.build_spec(cfg, body, request)
         if body.get("stream"):
             if spec.n > 1:
                 raise InvalidRequest("流式输出暂不支持 n>1", param="n")
@@ -146,7 +146,7 @@ def create_app(cfg: Optional[Config] = None, backend: Optional[Backend] = None) 
     async def create_response(request: Request):
         check_auth(request)
         body = await read_json(request)
-        spec = responses.build_spec(cfg, store, body, request)
+        spec = await responses.build_spec(cfg, store, body, request)
         if body.get("stream"):
             gen = await responses.sse_response(engine, store, spec, body)
             return StreamingResponse(gen, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -159,7 +159,7 @@ def create_app(cfg: Optional[Config] = None, backend: Optional[Backend] = None) 
     async def anthropic_messages(request: Request):
         check_auth(request)
         body = await read_json(request)
-        spec = anthropic.build_spec(cfg, body, request)
+        spec = await anthropic.build_spec(cfg, body, request)
         if body.get("stream"):
             gen = await anthropic.sse_response(engine, cfg, spec)
             return StreamingResponse(gen, media_type="text/event-stream", headers=SSE_HEADERS)
@@ -170,7 +170,7 @@ def create_app(cfg: Optional[Config] = None, backend: Optional[Backend] = None) 
         check_auth(request)
         body = await read_json(request)
         body.setdefault("max_tokens", 1)
-        spec = anthropic.build_spec(cfg, body, request)
+        spec = await anthropic.build_spec(cfg, body, request)
         return {"input_tokens": anthropic.count_tokens(spec)}
 
     # ------------------------------------------------------------------ #

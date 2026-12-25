@@ -2,7 +2,7 @@
 import json
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from .common import apply_headers, note_ignored, opt_int, parts_to_text, resolve_model, stop_list
+from .common import add_attachment, apply_headers, note_ignored, opt_int, resolve_model, stop_list
 from .config import Config
 from .errors import GatewayError, InvalidRequest, anthropic_error_body
 from .logs import logger
@@ -12,8 +12,21 @@ from .spec import ChatSpec, Msg, Result, ToolCall, ToolDef, estimate_tokens, new
 IGNORED = ["temperature", "top_p", "top_k", "metadata", "service_tier", "container", "mcp_servers"]
 
 
-def _blocks_text(cfg: Config, content: Any) -> str:
-    """Anthropic 的 text 块 -> 文本；图片/文档按 image_policy 处理。"""
+async def _media_block(cfg: Config, files: list, b: Dict[str, Any], kind: str) -> str:
+    """Anthropic 的 image/document 块（source 为 base64 或 url）-> 附件。"""
+    src = b.get("source") or {}
+    st = src.get("type")
+    mime = src.get("media_type")
+    if st == "base64":
+        return await add_attachment(cfg, files, kind, data=src.get("data"), mime=mime,
+                                    filename=b.get("title") if kind == "document" else None)
+    if st == "url":
+        return await add_attachment(cfg, files, kind, url=src.get("url"), mime=mime)
+    return ""
+
+
+async def _blocks_text(cfg: Config, content: Any, files: list) -> str:
+    """Anthropic 的 text/图片/文档 块 -> 文本（并收集附件）。"""
     if isinstance(content, str):
         return content
     out: List[str] = []
@@ -23,8 +36,10 @@ def _blocks_text(cfg: Config, content: Any) -> str:
         t = b.get("type")
         if t == "text":
             out.append(str(b.get("text", "")))
-        elif t in ("image", "document"):
-            out.append(parts_to_text(cfg, [{"type": t}]))
+        elif t == "image":
+            out.append(await _media_block(cfg, files, b, "image"))
+        elif t == "document":
+            out.append(await _media_block(cfg, files, b, "document"))
     return "".join(out)
 
 
@@ -34,13 +49,14 @@ def _system_text(cfg: Config, system: Any) -> str:
     return "\n".join(str(b.get("text", "")) for b in system or [] if isinstance(b, dict) and b.get("type") == "text")
 
 
-def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
+async def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
     if not isinstance(body.get("messages"), list) or not body["messages"]:
         raise InvalidRequest("messages 不能为空", param="messages")
     if body.get("max_tokens") is None:
         raise InvalidRequest("max_tokens: Field required", param="max_tokens")
     shown, site, search = resolve_model(cfg, body.get("model"))
     msgs: List[Msg] = []
+    files: list = []
     sys_text = _system_text(cfg, body.get("system"))
     if sys_text:
         msgs.append(Msg("system", sys_text))
@@ -59,8 +75,10 @@ def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
             t = b.get("type")
             if t == "text":
                 text_parts.append(str(b.get("text", "")))
-            elif t in ("image", "document"):
-                text_parts.append(parts_to_text(cfg, [{"type": t}]))
+            elif t == "image":
+                text_parts.append(await _media_block(cfg, files, b, "image"))
+            elif t == "document":
+                text_parts.append(await _media_block(cfg, files, b, "document"))
             elif t == "tool_use":
                 calls.append(ToolCall(b.get("id") or new_id("toolu_"), b.get("name", ""),
                                       json.dumps(b.get("input") or {}, ensure_ascii=False)))
@@ -69,7 +87,7 @@ def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
                     msgs.append(Msg(role, "".join(text_parts)))
                     text_parts = []
                 c = b.get("content")
-                txt = c if isinstance(c, str) else _blocks_text(cfg, c)
+                txt = c if isinstance(c, str) else await _blocks_text(cfg, c, files)
                 if b.get("is_error"):
                     txt = "[error] " + txt
                 msgs.append(Msg("tool", txt, tool_call_id=b.get("tool_use_id")))
@@ -80,7 +98,7 @@ def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
 
     tools = [ToolDef(t["name"], t.get("description", "") or "", t.get("input_schema") or {"type": "object"})
              for t in body.get("tools") or [] if isinstance(t, dict) and t.get("name") and "input_schema" in t]
-    spec = ChatSpec(model=shown, site_model=site, messages=msgs, tools=tools,
+    spec = ChatSpec(model=shown, site_model=site, messages=msgs, files=files, tools=tools,
                     stop=stop_list(body.get("stop_sequences")), max_tokens=opt_int(body, "max_tokens"),
                     search=search or any(isinstance(t, dict) and str(t.get("type", "")).startswith("web_search")
                                          for t in body.get("tools") or []))

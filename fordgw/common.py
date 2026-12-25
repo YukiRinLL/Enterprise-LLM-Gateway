@@ -79,23 +79,117 @@ def apply_headers(spec: ChatSpec, request: Request) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 内容片段
+# 内容片段 / 附件
 # --------------------------------------------------------------------------- #
-_UNSUPPORTED_PARTS = {
-    "image_url", "input_image", "image", "input_audio", "audio", "file", "input_file", "document", "video",
+_DEFAULTS = {
+    "image": ("image.png", "image/png"),
+    "document": ("document.pdf", "application/pdf"),
+    "file": ("file.bin", "application/octet-stream"),
+    "audio": ("audio.mp3", "audio/mpeg"),
 }
 
 
-def unsupported_part(cfg: Config, kind: str) -> str:
+def _unsupported(cfg: Config, kind: str, raise_error: bool = True) -> str:
     if cfg.image_policy == "placeholder":
         return f"[{kind} omitted: not supported by the upstream]"
-    raise InvalidRequest(
-        f"当前上游不支持 `{kind}` 类型的输入。设置环境变量 FORD_LLM_IMAGE_POLICY=placeholder 可改为忽略并用占位文本替代。",
-        param="messages", code="unsupported_content")
+    if raise_error:
+        raise InvalidRequest(
+            f"当前上游不支持 `{kind}` 类型的输入。设置 FORD_LLM_IMAGE_POLICY=placeholder 可忽略，"
+            "或保持默认 upload 以作为附件上传。", param="messages", code="unsupported_content")
+    return ""
 
 
-def parts_to_text(cfg: Config, content: Any) -> str:
-    """OpenAI/Responses 风格的 content（字符串或片段数组）-> 文本。"""
+def mime_from_name(name: Optional[str]) -> Optional[str]:
+    if not name:
+        return None
+    import mimetypes
+    return mimetypes.guess_type(name)[0]
+
+
+def _name_from_url(url: str) -> Optional[str]:
+    from urllib.parse import unquote, urlparse
+    base = unquote(os_path_basename(urlparse(url).path))
+    return base or None
+
+
+def os_path_basename(p: str) -> str:
+    return p.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _decode_data_url(url: str) -> Tuple[bytes, Optional[str]]:
+    import base64
+    from urllib.parse import unquote_to_bytes
+    header, _, payload = url.partition(",")
+    mime = None
+    if header.startswith("data:"):
+        mime = header[5:].split(";")[0] or None
+    data = base64.b64decode(payload) if ";base64" in header else unquote_to_bytes(payload)
+    return data, mime
+
+
+async def _download(url: str) -> Tuple[bytes, Optional[str]]:
+    import httpx
+    async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        r = await client.get(url)
+    if r.status_code != 200:
+        raise InvalidRequest(f"下载附件失败 {url[:80]} (HTTP {r.status_code})",
+                             param="messages", code="attachment_download_failed")
+    mime = (r.headers.get("content-type") or "").split(";")[0] or None
+    return r.content, mime
+
+
+async def add_attachment(cfg: Config, files: list, kind: str, *, data: Any = None,
+                         url: Optional[str] = None, mime: Optional[str] = None,
+                         filename: Optional[str] = None) -> str:
+    """把一个附件加入 files 列表并返回写入提示词的占位说明。"""
+    if cfg.image_policy == "error":
+        return _unsupported(cfg, kind)
+    if cfg.image_policy == "placeholder":
+        return _unsupported(cfg, kind)
+
+    name = filename
+    data_mime = None
+    if isinstance(data, str):
+        if data.startswith("data:"):
+            raw, data_mime = _decode_data_url(data)
+        else:
+            import base64
+            try:
+                raw = base64.b64decode(data)
+            except Exception:
+                raise InvalidRequest(f"无法解码 {kind} 的 base64 数据", param="messages", code="invalid_attachment")
+    elif isinstance(data, (bytes, bytearray)):
+        raw = bytes(data)
+    elif url:
+        if url.startswith("data:"):
+            raw, data_mime = _decode_data_url(url)
+        else:
+            if not name:
+                name = _name_from_url(url)
+            try:
+                raw, data_mime = await _download(url)
+            except InvalidRequest:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise InvalidRequest(f"下载附件失败: {e}", param="messages", code="attachment_download_failed")
+    else:
+        return ""                                        # 例如仅有 file_id，暂不支持
+
+    default_name, default_mime = _DEFAULTS.get(kind, _DEFAULTS["file"])
+    if not name:
+        name = default_name
+    mime = mime or data_mime or mime_from_name(name) or default_mime
+    limit = cfg.max_file_mb * 1024 * 1024
+    if len(raw) > limit:
+        raise InvalidRequest(f"附件 `{name}` 超过 {cfg.max_file_mb}MB 上限", param="messages", code="file_too_large")
+
+    from .spec import FileInput
+    files.append(FileInput(name=name, data=raw, mime=mime))
+    return f"[attached {kind}: {name}]"
+
+
+async def content_to_text(cfg: Config, content: Any, files: list) -> str:
+    """OpenAI/Responses 风格的 content（字符串或片段数组）-> 文本，同时收集图片/文件附件。"""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -106,16 +200,39 @@ def parts_to_text(cfg: Config, content: Any) -> str:
     for p in content or []:
         if isinstance(p, str):
             out.append(p)
-        elif isinstance(p, dict):
-            t = p.get("type")
-            if t in (None, "text", "input_text", "output_text"):
-                out.append(str(p.get("text", "")))
-            elif t == "refusal":
-                out.append(str(p.get("refusal", "")))
-            elif t in _UNSUPPORTED_PARTS:
-                out.append(unsupported_part(cfg, t))
-            # 其它未知类型静默忽略
+            continue
+        if not isinstance(p, dict):
+            continue
+        t = p.get("type")
+        if t in (None, "text", "input_text", "output_text"):
+            out.append(str(p.get("text", "")))
+        elif t == "refusal":
+            out.append(str(p.get("refusal", "")))
+        elif t in ("image_url", "input_image", "image"):
+            iu = p.get("image_url")
+            url = iu.get("url") if isinstance(iu, dict) else iu
+            if not url:
+                url = p.get("url")
+            out.append(await add_attachment(cfg, files, "image", url=url, filename=p.get("filename")))
+        elif t in ("file", "input_file", "document"):
+            src = p.get("file") if isinstance(p.get("file"), dict) else p
+            fname = src.get("filename") or src.get("name")
+            fdata = src.get("file_data") or src.get("data")
+            furl = src.get("file_url") or src.get("url")
+            if fdata is None and furl is None and src.get("file_id"):
+                out.append(_unsupported(cfg, "file", raise_error=False))
+                continue
+            out.append(await add_attachment(cfg, files, "file", data=fdata, url=furl,
+                                            mime=src.get("mime_type") or src.get("media_type"), filename=fname))
+        elif t in ("input_audio", "audio", "video"):
+            out.append(_unsupported(cfg, t, raise_error=False))
+        # 其它未知类型静默忽略
     return "".join(out)
+
+
+# 兼容旧调用（无附件收集需求时使用；遇到图片会按 policy 处理）
+async def parts_to_text(cfg: Config, content: Any, files: Optional[list] = None) -> str:
+    return await content_to_text(cfg, content, files if files is not None else [])
 
 
 def stop_list(v: Any) -> List[str]:

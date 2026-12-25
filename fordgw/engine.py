@@ -122,13 +122,14 @@ class Engine:
         if not prompt:
             from .errors import InvalidRequest
             raise InvalidRequest("messages 不能为空", param="messages")
-        greq = GenRequest(content=prompt, model=spec.site_model, reasoning=spec.reasoning,
-                          search=spec.search, temporary=self.cfg.temporary)
-        logger.info("引擎: model=%s->%s reasoning=%s search=%s tools=%d json=%s stop=%s max_tokens=%s 忽略参数=%s",
+        logger.info("引擎: model=%s->%s reasoning=%s search=%s tools=%d files=%d json=%s stop=%s max_tokens=%s 忽略参数=%s",
                     spec.model, spec.site_model, spec.reasoning, spec.search, len(spec.tools),
-                    bool(spec.json_mode), spec.stop, spec.max_tokens, spec.ignored)
+                    len(spec.files), bool(spec.json_mode), spec.stop, spec.max_tokens, spec.ignored)
         logger.info("最终 prompt(%d 字符): %s", len(prompt), clip(prompt))
 
+        file_refs = await self.backend.upload_files(spec.files) if spec.files else []
+        greq = GenRequest(content=prompt, model=spec.site_model, reasoning=spec.reasoning,
+                          search=spec.search, temporary=self.cfg.temporary, files=file_refs)
         await self._acquire()
         t0 = time.time()
         res = Result(prompt_tokens=estimate_tokens(prompt))

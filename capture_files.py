@@ -10,10 +10,11 @@
     2. 发送一条消息让它把文件内容/图片描述出来；
     3. （可选）打开联网搜索开关，再发一条消息。
 
-脚本只记录 llm.ford.com/api/ 下的请求 URL、方法、请求体和响应前 2500 字符，
-不记录 cookie / Authorization 等凭证。
+脚本只记录 llm.ford.com 与 storage.googleapis.com 的请求 URL、方法、请求体/头
+（不记录 cookie / Authorization 等凭证）和响应前 2500 字符。
 """
 import asyncio
+import base64
 import json
 import os
 import time
@@ -24,6 +25,12 @@ from playwright.async_api import async_playwright
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "probe_output")
 PROFILE = os.path.join(HERE, "browser_profile")
+HOSTS = ("llm.ford.com", "storage.googleapis.com")
+SKIP_HEADERS = {"cookie", "authorization", "x-goog-signature", "set-cookie"}
+
+
+def _clean_headers(h):
+    return {k: v for k, v in (h or {}).items() if k.lower() not in SKIP_HEADERS}
 
 
 async def main():
@@ -32,31 +39,56 @@ async def main():
     open(log_path, "w", encoding="utf-8").close()
     print("抓包文件:", log_path)
 
+    def write(rec):
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
     async with async_playwright() as p:
         ctx = await p.chromium.launch_persistent_context(PROFILE, headless=False, no_viewport=True)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
-        async def on_response(resp):
+        async def on_request(req):
             try:
-                req = resp.request
-                if req.resource_type not in ("fetch", "xhr", "websocket"):
+                host = urlparse(req.url).netloc
+                if not any(h in host for h in HOSTS):
                     return
-                host = urlparse(resp.url).netloc
-                if "llm.ford.com" not in host:
-                    return
-                rec = {"t": time.time(), "method": req.method, "url": resp.url, "status": resp.status,
-                       "req_content_type": (req.headers or {}).get("content-type"),
-                       "post": (req.post_data or "")[:4000]}
+                buf = b""
                 try:
-                    rec["resp_head"] = (await resp.text())[:2500]
-                except Exception as e:  # noqa: BLE001
-                    rec["resp_head"] = f"<unreadable: {e}>"
-                with open(log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                print("捕获:", req.method, resp.url[:120])
+                    buf = req.post_data_buffer() or b""
+                except Exception:
+                    pass
+                body = None
+                if buf:
+                    try:
+                        body = buf.decode("utf-8")
+                    except UnicodeDecodeError:
+                        body = f"<binary {len(buf)} bytes> b64head=" + base64.b64encode(buf[:120]).decode()
+                write({"t": time.time(), "kind": "req", "method": req.method, "url": req.url,
+                       "headers": _clean_headers(await req.all_headers()),
+                       "body": body, "body_len": len(buf)})
+                print("REQ:", req.method, req.url[:110])
             except Exception:
                 pass
 
+        async def on_response(resp):
+            try:
+                req = resp.request
+                host = urlparse(resp.url).netloc
+                if not any(h in host for h in HOSTS):
+                    return
+                if req.resource_type not in ("fetch", "xhr") and "storage.googleapis" not in host:
+                    return
+                try:
+                    body = (await resp.text())[:2500]
+                except Exception as e:  # noqa: BLE001
+                    body = f"<unreadable: {e}>"
+                write({"t": time.time(), "kind": "resp", "method": req.method, "url": resp.url,
+                       "status": resp.status, "resp_head": body})
+                print("RESP:", resp.status, req.method, resp.url[:110])
+            except Exception:
+                pass
+
+        page.on("request", on_request)
         page.on("response", on_response)
         await page.goto("https://www.llm.ford.com/")
         print("请在浏览器中上传文件并发送消息，完成后关闭浏览器窗口。")

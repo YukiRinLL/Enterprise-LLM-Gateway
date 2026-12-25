@@ -4,7 +4,7 @@ import json
 import time
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from .common import (apply_headers, note_ignored, opt_int, parts_to_text, resolve_model, stop_list)
+from .common import (apply_headers, content_to_text, note_ignored, opt_int, resolve_model, stop_list)
 from .config import Config
 from .errors import GatewayError, InvalidRequest, openai_error_body
 from .logs import logger
@@ -74,12 +74,13 @@ def _effort(body: Dict[str, Any]) -> Optional[str]:
     return body.get("reasoning_effort")
 
 
-def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
+async def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
     msgs_in = body.get("messages")
     if not isinstance(msgs_in, list) or not msgs_in:
         raise InvalidRequest("messages 不能为空", param="messages")
     shown, site, search = resolve_model(cfg, body.get("model"))
     msgs: List[Msg] = []
+    files: list = []
     for i, m in enumerate(msgs_in):
         if not isinstance(m, dict) or "role" not in m:
             raise InvalidRequest(f"messages[{i}] 缺少 role", param="messages")
@@ -87,7 +88,8 @@ def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
         if role in ("developer",):
             role = "system"
         if role == "function":                                   # 旧版 function 角色
-            msgs.append(Msg("tool", parts_to_text(cfg, m.get("content")), tool_call_id=m.get("name"), name=m.get("name")))
+            txt = await content_to_text(cfg, m.get("content"), files)
+            msgs.append(Msg("tool", txt, tool_call_id=m.get("name"), name=m.get("name")))
             continue
         tcs: List[ToolCall] = []
         for tc in m.get("tool_calls") or []:
@@ -99,11 +101,11 @@ def build_spec(cfg: Config, body: Dict[str, Any], request) -> ChatSpec:
         if isinstance(m.get("function_call"), dict) and m["function_call"].get("name"):
             fc = m["function_call"]
             tcs.append(ToolCall(new_id("call_"), fc["name"], fc.get("arguments") or "{}"))
-        msgs.append(Msg(role, parts_to_text(cfg, m.get("content")), tcs,
+        msgs.append(Msg(role, await content_to_text(cfg, m.get("content"), files), tcs,
                         tool_call_id=m.get("tool_call_id"), name=m.get("name")))
 
     spec = ChatSpec(
-        model=shown, site_model=site, messages=msgs, tools=parse_tools(body),
+        model=shown, site_model=site, messages=msgs, files=files, tools=parse_tools(body),
         stop=stop_list(body.get("stop")),
         max_tokens=opt_int(body, "max_completion_tokens", "max_tokens"),
         json_mode=parse_response_format(body.get("response_format")),

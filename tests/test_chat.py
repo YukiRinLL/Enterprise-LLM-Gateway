@@ -135,10 +135,10 @@ def test_content_parts_text(make_client, backend):
     assert backend.requests[-1].content == "ab"
 
 
-def test_image_part_error_by_default(make_client, backend):
-    c = make_client()
+def test_image_part_error_policy(make_client, backend):
+    c = make_client(image_policy="error")
     r = c.post("/v1/chat/completions", json={"model": "gpt-o3-mini", "messages": [
-        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://x"}}]}]})
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}]})
     assert r.status_code == 400
     assert r.json()["error"]["code"] == "unsupported_content"
 
@@ -147,9 +147,22 @@ def test_image_part_placeholder(make_client, backend):
     c = make_client(image_policy="placeholder")
     r = c.post("/v1/chat/completions", json={"model": "gpt-o3-mini", "messages": [
         {"role": "user", "content": [{"type": "text", "text": "look: "},
-                                     {"type": "image_url", "image_url": {"url": "http://x"}}]}]})
+                                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}]})
     assert r.status_code == 200
     assert "omitted" in backend.requests[-1].content
+
+
+def test_image_part_uploaded_by_default(make_client, backend):
+    c = make_client()
+    r = c.post("/v1/chat/completions", json={"model": "gpt-o3-mini", "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "what is this? "},
+                                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]}]})
+    assert r.status_code == 200, r.text
+    assert len(backend.uploads) == 1 and len(backend.uploads[0]) == 1
+    f = backend.uploads[0][0]
+    assert f.name == "image.png" and f.mime == "image/png" and f.data == b"\x89PNG\r\n\x1a\n"
+    assert backend.requests[-1].files[0]["name"] == "image.png"
+    assert "[attached image: image.png]" in backend.requests[-1].content
 
 
 def test_empty_messages_400(make_client, backend):

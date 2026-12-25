@@ -6,18 +6,19 @@
     ("finish", str)      站点给出的 finishReason
 """
 import asyncio
+import hashlib
 import json
+import os
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 from .config import BASE_URL, Config, HERE
-from .errors import BackendError, BackendTimeout, LoginRequired
+from .errors import BackendError, BackendTimeout, InvalidRequest, LoginRequired
 from .logs import clip, logger
-
-import os
+from .spec import FileInput
 
 PROFILE_DIR = os.path.join(HERE, "browser_profile")
 
@@ -31,6 +32,7 @@ class GenRequest:
     reasoning: str = "medium"  # low | medium | high
     search: bool = False
     temporary: bool = True
+    files: List[Dict[str, str]] = field(default_factory=list)   # 已上传: [{name, id}]
 
 
 class Backend:
@@ -41,6 +43,9 @@ class Backend:
 
     async def healthy(self) -> bool:
         return True
+
+    async def upload_files(self, files: List[FileInput]) -> List[Dict[str, str]]:
+        raise InvalidRequest("当前后端不支持文件/图片上传", code="unsupported_content")
 
     def generate(self, req: GenRequest) -> AsyncIterator[Event]:
         raise NotImplementedError
@@ -80,6 +85,7 @@ class FordBackend(Backend):
         self.streams: Dict[str, asyncio.Queue] = {}
         self._login_lock = asyncio.Lock()
         self._unknown_types: Set[str] = set()
+        self._file_cache: Dict[str, Dict[str, str]] = {}      # sha256(data) -> {name, id}
 
     # ---------------- 生命周期 ----------------
     async def start(self):
@@ -174,10 +180,73 @@ class FordBackend(Backend):
         return data["result"]["data"]["json"]
 
     # ---------------- 生成 ----------------
+    # ---------------- 文件上传 ----------------
+    _JS_POST_JSON = """async ([u, b]) => {
+        const r = await fetch(u, {method:'POST', credentials:'include',
+            headers:{'content-type':'application/json'}, body:b});
+        return {status:r.status, text:await r.text()};
+    }"""
+
+    async def _presigned(self, metas: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+        body = json.dumps({"files": metas})
+        try:
+            res = await self.page.evaluate(self._JS_POST_JSON, ["/api/files/presigned", body])
+        except Exception as e:
+            raise BackendError(f"请求预签名失败: {e}", retryable=True)
+        if res["status"] in (401, 403):
+            raise PermissionError("登录已失效")
+        if res["status"] != 200:
+            raise BackendError(f"预签名失败 (HTTP {res['status']}): {res['text'][:200]}")
+        try:
+            return json.loads(res["text"])
+        except Exception:
+            raise BackendError(f"预签名返回异常: {res['text'][:200]}")
+
+    async def _put_bytes(self, url: str, f: FileInput) -> None:
+        import httpx
+        headers = {"content-type": f.mime or "application/octet-stream", "x-goog-meta-name": f.name}
+        async with httpx.AsyncClient(timeout=120) as client:
+            r = await client.put(url, content=f.data, headers=headers)
+        if r.status_code not in (200, 201):
+            raise BackendError(f"上传文件 {f.name} 失败 (HTTP {r.status_code}): {r.text[:200]}", retryable=True)
+
+    async def upload_files(self, files: List[FileInput]) -> List[Dict[str, str]]:
+        refs: List[Dict[str, str]] = []
+        pending: List[Tuple[str, FileInput]] = []
+        for f in files:
+            key = hashlib.sha256(f.data).hexdigest()
+            if key in self._file_cache:
+                refs.append(self._file_cache[key])
+            else:
+                pending.append((key, f))
+        if not pending:
+            return refs
+        if self.page is None or self.page.is_closed():
+            await self._recover()
+        metas = [{"name": f.name, "size": len(f.data)} for _, f in pending]
+        logger.info("上传文件: %s", [(f.name, len(f.data)) for _, f in pending])
+        try:
+            pres = await self._presigned(metas)
+        except PermissionError:
+            await self.ensure_login()
+            try:
+                pres = await self._presigned(metas)
+            except PermissionError:
+                raise LoginRequired("登录已失效，请重新登录")
+        if not isinstance(pres, list) or len(pres) != len(pending):
+            raise BackendError(f"预签名返回条目数不符: {str(pres)[:200]}")
+        for (key, f), item in zip(pending, pres):
+            await self._put_bytes(item["url"], f)
+            ref = {"name": item.get("name", f.name), "id": item["id"]}
+            self._file_cache[key] = ref
+            refs.append(ref)
+            logger.info("文件已上传: %s -> id=%s", f.name, item["id"])
+        return refs
+
     async def _create(self, req: GenRequest) -> dict:
         payload = {
             "type": "new", "model": req.model, "content": req.content,
-            "classification": "confidential", "files": [],
+            "classification": "confidential", "files": req.files or [],
             "reasoning": req.reasoning, "search": req.search, "temporary": req.temporary,
         }
         try:

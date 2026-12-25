@@ -61,7 +61,8 @@ class Config:
     retries: int = 1
     request_timeout: float = 180.0
     # 输入
-    image_policy: str = "error"            # error | placeholder
+    image_policy: str = "upload"           # upload | placeholder | error
+    max_file_mb: int = 50
     # 输出
     expose_reasoning: bool = True
     # 日志
@@ -96,7 +97,8 @@ class Config:
             queue_timeout=_float("FORD_LLM_QUEUE_TIMEOUT", 120.0),
             retries=max(0, _int("FORD_LLM_RETRIES", 1)),
             request_timeout=_float("FORD_LLM_TIMEOUT", 180.0),
-            image_policy=os.environ.get("FORD_LLM_IMAGE_POLICY", "error").strip().lower(),
+            image_policy=os.environ.get("FORD_LLM_IMAGE_POLICY", "upload").strip().lower(),
+            max_file_mb=_int("FORD_LLM_MAX_FILE_MB", 50),
             expose_reasoning=_bool("FORD_LLM_EXPOSE_REASONING", "1"),
             log_level=os.environ.get("FORD_LLM_LOG_LEVEL", "INFO").upper(),
             log_dir=os.environ.get("FORD_LLM_LOG_DIR", os.path.join(HERE, "logs")),

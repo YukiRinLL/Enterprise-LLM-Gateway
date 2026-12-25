@@ -12,7 +12,7 @@
 
 | 接口 | 方法 | 说明 |
 | :--- | :--- | :--- |
-| `/v1/chat/completions` | POST | OpenAI Chat Completions（流式/非流式、工具调用、`n`、`stop`、`max_tokens`、`response_format`、推理内容） |
+| `/v1/chat/completions` | POST | OpenAI Chat Completions（流式/非流式、工具调用、图片/文件附件、`n`、`stop`、`max_tokens`、`response_format`、推理内容） |
 | `/v1/completions` | POST | 旧版文本补全（支持 `prompt` 字符串/数组、`n`、`echo`、流式） |
 | `/v1/responses` | POST | OpenAI Responses API（`input`、`instructions`、工具调用、`previous_response_id`、流式事件） |
 | `/v1/messages` | POST | Anthropic Messages API（`system`、工具 `tool_use`/`tool_result`、流式事件） |
@@ -68,7 +68,8 @@ FordLLM 站点每次生成只接受 **一条用户消息**，没有原生 functi
 | `FORD_LLM_QUEUE_TIMEOUT` | `120` | 排队等待上限（秒），超时返回 429 |
 | `FORD_LLM_RETRIES` | `1` | 后端在产出内容前失败时的重试次数 |
 | `FORD_LLM_TIMEOUT` | `180` | 等待模型响应的超时（秒） |
-| `FORD_LLM_IMAGE_POLICY` | `error` | 遇到图片/文件输入：`error` 报 400，`placeholder` 用占位文本替代 |
+| `FORD_LLM_IMAGE_POLICY` | `upload` | 遇到图片/文件输入：`upload` 上传为附件（默认），`placeholder` 用占位文本替代，`error` 报 400 |
+| `FORD_LLM_MAX_FILE_MB` | `50` | 单个附件大小上限（MB） |
 | `FORD_LLM_EXPOSE_REASONING` | `1` | 是否转发推理/思考内容 |
 | `FORD_LLM_LOG_LEVEL` | `INFO` | 日志级别 |
 | `FORD_LLM_LOG_DIR` | `logs` | 日志目录（`gateway.log`，自动滚动） |
@@ -204,15 +205,23 @@ python -m pytest tests -q
 
 ---
 
-## 文件 / 图片上传（待抓包实现）
+## 文件 / 图片上传
 
-上游站点有附件上传，但网关目前无法自动处理图片/文件输入。如需支持，请先用抓包脚本捕获站点真实的「上传」接口：
+默认已支持。网关会把请求里的图片/文件自动上传到 FordLLM 站点，再附在 `generation.create` 的 `files` 字段里：
 
-```bash
-python capture_files.py
-```
+1. `POST /api/files/presigned`（`{"files":[{"name","size"}]}`）→ 拿到上传 `url` 与文件 `id`；
+2. `PUT url`（`content-type` + `x-goog-meta-name: <name>`，body 为文件字节）；
+3. `generation.create` 附带 `files: [{"name","id"}]`。
 
-按提示在浏览器里手动上传文件并发送一条消息，接口信息会保存到 `probe_output/capture.jsonl`。拿到上传接口后再据此扩展。
+支持各协议的附件写法：
+
+- **OpenAI Chat / Completions**：`image_url`（`data:` URL 或 http(s) URL）、`input_file`/`file`（`file_data`/`file_url`）。
+- **Responses API**：`input_image`、`input_file`（`file_data`/`file_url`）。
+- **Anthropic Messages**：`image` / `document`（`source.type` 为 `base64` 或 `url`），以及 `tool_result` 里的附件。
+
+相同内容的附件会在进程内按 SHA-256 缓存，不重复上传。可用 `FORD_LLM_IMAGE_POLICY=placeholder` 改为忽略附件，或用 `error` 直接拒绝。
+
+如需重新抓取站点上传接口（例如接口变更），可运行 `capture_files.py` 并手动在浏览器里上传一次，记录会写入 `probe_output/capture.jsonl`。
 
 ---
 

@@ -22,6 +22,7 @@ class FakeBackend(Backend):
 
     def __init__(self):
         self.requests: List[GenRequest] = []
+        self.uploads: List[list] = []
         self.script: List[tuple] = [("text", "Hello"), ("text", " world"), ("finish", "stop")]
         self.fail_times = 0
         self.fail_retryable = False
@@ -32,6 +33,11 @@ class FakeBackend(Backend):
 
     async def healthy(self) -> bool:
         return True
+
+    async def upload_files(self, files):
+        import hashlib
+        self.uploads.append(list(files))
+        return [{"name": f.name, "id": "fake_" + hashlib.sha256(f.data).hexdigest()[:8]} for f in files]
 
     async def generate(self, req: GenRequest):
         self.requests.append(req)

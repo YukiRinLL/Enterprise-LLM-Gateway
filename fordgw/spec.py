@@ -25,6 +25,13 @@ class ToolCall:
 
 
 @dataclass
+class FileInput:
+    name: str
+    data: bytes
+    mime: str = "application/octet-stream"
+
+
+@dataclass
 class Msg:
     role: str  # system | user | assistant | tool
     text: str = ""
@@ -38,6 +45,7 @@ class ChatSpec:
     model: str                      # 客户端传入的模型名（原样回显）
     site_model: str                 # 站点内部模型 ID
     messages: List[Msg]
+    files: List[FileInput] = field(default_factory=list)   # 待上传的图片/文件
     tools: List[ToolDef] = field(default_factory=list)
     tool_choice: str = "auto"       # auto | none | required | function
     tool_choice_name: Optional[str] = None
