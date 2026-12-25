@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+browser_profile/
+logs/
+probe_output/
+tests/_logs/
+.env

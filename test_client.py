@@ -6,7 +6,7 @@ client = openai.OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="llm-ford",
+    model="gpt-o3-mini",
     messages=[{"role": "user", "content": "你好，请自我介绍一下"}]
 )
 

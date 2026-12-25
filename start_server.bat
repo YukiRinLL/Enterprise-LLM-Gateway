@@ -3,8 +3,7 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 
-rem ---- Optional settings ----
-rem set TARGET_LLM_URL=https://www.llm.example.com
+rem ---- Optional settings (remove "rem" to enable) ----
 rem set GATEWAY_DEFAULT_MODEL=gpt-o3-mini
 rem set GATEWAY_TEMPORARY=1
 rem set GATEWAY_API_KEY=
@@ -26,7 +25,7 @@ echo A browser window will open. If not logged in, please log in there.
 echo Press Ctrl+C to stop.
 echo.
 
-"%PYTHON_EXE%" ford_openai_proxy.py
+"%PYTHON_EXE%" llm_gateway.py
 
 echo.
 echo Server stopped.
